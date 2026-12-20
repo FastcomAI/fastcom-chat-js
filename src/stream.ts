@@ -1,7 +1,7 @@
 import { ChatApiError } from './http.js';
 import { SseParser } from './sse.js';
 import type { StreamTransport } from './transport.js';
-import type { ConnectedEvent, MessageEvent, RatingEvent, StreamEvent } from './types.js';
+import type { ConnectedEvent, MessageEvent, RatingEvent, ReadEvent, StreamEvent, TypingEvent } from './types.js';
 
 export type StreamState = 'connecting' | 'open' | 'reconnecting' | 'closed';
 
@@ -9,10 +9,18 @@ export interface StreamHandlers {
   /** Every event, including types this SDK version does not know yet. */
   onEvent?(event: StreamEvent): void;
   onConnected?(event: ConnectedEvent): void;
-  /** A reply from the business, bot or human. */
+  /**
+   * A reply from the business, bot or human (`isFromPage: true`), or the
+   * user's own message sent from another device (`isFromPage: false`; match
+   * it to yours by `clientMessageId` so it is not drawn twice).
+   */
   onMessage?(event: MessageEvent): void;
   /** A rating card was answered; close it on this device too. */
   onRating?(event: RatingEvent): void;
+  /** Someone at the business read the conversation: show "Seen" when `ui.showSeenStatus` is on. */
+  onRead?(event: ReadEvent): void;
+  /** Someone on the team is typing a reply (`on`), or stopped. */
+  onTyping?(event: TypingEvent): void;
   onStateChange?(state: StreamState): void;
   /** A connection attempt failed. The stream keeps retrying unless the state becomes `closed`. */
   onError?(error: Error): void;
@@ -200,6 +208,12 @@ export class ChatStream {
         break;
       case 'rating':
         this.callHandler(() => this.handlers.onRating?.(event));
+        break;
+      case 'read':
+        this.callHandler(() => this.handlers.onRead?.(event));
+        break;
+      case 'typing':
+        this.callHandler(() => this.handlers.onTyping?.(event));
         break;
     }
   }

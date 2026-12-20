@@ -4,9 +4,13 @@ import { TokenCache, type TokenProvider } from './token.js';
 import { fetchTransport, isReactNative, xhrTransport, type StreamTransport } from './transport.js';
 import type {
   AppConfig,
+  HelpContent,
+  HistoryPage,
   PendingRatingCard,
+  ReceiptType,
   SendableMessageType,
   SendMessageResult,
+  SendOptions,
   SessionToken,
   SubmitRatingResult,
   UploadResult,
@@ -68,12 +72,70 @@ export class ChatClient {
     }
   }
 
-  /** Sends a text message, or a media URL returned by `upload()`. */
-  async sendMessage(content: string, messageType: SendableMessageType = 'TEXT'): Promise<SendMessageResult> {
+  /**
+   * Sends a text message, or a media URL returned by `upload()`. Each call
+   * carries a `clientMessageId`, so the token-refresh retry, or your own retry
+   * with the same id, never saves the message twice.
+   */
+  async sendMessage(
+    content: string,
+    messageType: SendableMessageType = 'TEXT',
+    options: SendOptions = {},
+  ): Promise<SendMessageResult> {
+    return this.postMessage({
+      content,
+      messageType,
+      clientMessageId: options.clientMessageId ?? newClientMessageId(),
+      ...(options.helpArticleId ? { helpArticle: { id: options.helpArticleId } } : {}),
+    });
+  }
+
+  /**
+   * The user tapped a `postback` button or a quick reply of message `messageId`
+   * (of card `card` in a carousel). The server sends the button's title as the
+   * user's message. A `web_url` button sends nothing: open its `url` instead.
+   */
+  async tapButton(
+    input: { messageId: string; index: number; card?: number },
+    options: SendOptions = {},
+  ): Promise<SendMessageResult> {
+    const buttonTap = { messageId: input.messageId, index: input.index, ...(input.card !== undefined ? { card: input.card } : {}) };
+    return this.postMessage({ buttonTap, clientMessageId: options.clientMessageId ?? newClientMessageId() });
+  }
+
+  /**
+   * One page of the conversation, oldest first. With no cursor, the latest
+   * page; `before` pages back from a message; `after` catches up after a
+   * reconnect (check `reset`).
+   */
+  async getMessages(options: { before?: string; after?: string; limit?: number } = {}): Promise<HistoryPage> {
+    if (options.before && options.after) throw new Error('Pass before or after, not both');
+    const params = new URLSearchParams();
+    if (options.before) params.set('before', options.before);
+    if (options.after) params.set('after', options.after);
+    if (options.limit !== undefined) params.set('limit', String(options.limit));
+    const query = params.toString();
+    return parseJson<HistoryPage>(await this.authed(`/messages${query ? `?${query}` : ''}`, { method: 'GET' }));
+  }
+
+  /**
+   * Tells the business the user received (`delivered`) or saw (`read`) its
+   * messages up to `upTo`. Drives the inbox's "Seen" and `unreadCount`.
+   */
+  async sendReceipt(type: ReceiptType, upTo: string): Promise<void> {
+    const res = await this.authed('/receipt', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ type, upTo }),
+    });
+    if (!res.ok) throw await toError(res);
+  }
+
+  private async postMessage(body: Record<string, unknown>): Promise<SendMessageResult> {
     const res = await this.authed('/message', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ content, messageType }),
+      body: JSON.stringify(body),
     });
     return parseJson<SendMessageResult>(res);
   }
@@ -88,13 +150,29 @@ export class ChatClient {
   }
 
   /** Uploads a file and sends it as a message in one call. */
-  async sendMedia(file: UploadFile, filename?: string): Promise<SendMessageResult> {
+  async sendMedia(file: UploadFile, filename?: string, options: SendOptions = {}): Promise<SendMessageResult> {
     const uploaded = await this.upload(file, filename);
-    return this.sendMessage(uploaded.url, uploaded.messageType);
+    return this.sendMessage(uploaded.url, uploaded.messageType, options);
   }
 
+  /** The app's name and bot state, plus the chat screen's look (`ui`) and `homeScreen`. */
   async getConfig(): Promise<AppConfig> {
     return parseJson<AppConfig>(await this.authed('/config', { method: 'GET' }));
+  }
+
+  /** The app's FAQ and info pages, for the home screen's FAQ and info cards. */
+  async getHelp(): Promise<HelpContent> {
+    return parseJson<HelpContent>(await this.authed('/help', { method: 'GET' }));
+  }
+
+  /** Counts a tap on a home screen card, for the dashboard. Never billed. */
+  async trackCardClick(cardId: string): Promise<void> {
+    const res = await this.authed('/event', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ type: 'card_click', cardId }),
+    });
+    if (!res.ok) throw await toError(res);
   }
 
   /** The newest unanswered rating card, for showing one the stream delivered while the app was closed. */
@@ -158,6 +236,19 @@ export class ChatClient {
     if (!res.ok) throw await toError(res);
     return (await res.json()) as SessionToken;
   }
+}
+
+/**
+ * A UUID. `crypto.randomUUID` is missing on React Native and older runtimes,
+ * where a random hex id of the same shape does the job: it only has to be
+ * unique to this user's messages.
+ */
+export function newClientMessageId(): string {
+  const c = (globalThis as { crypto?: { randomUUID?: () => string } }).crypto;
+  if (typeof c?.randomUUID === 'function') return c.randomUUID();
+  const hex = (n: number) =>
+    Array.from({ length: n }, () => Math.floor(Math.random() * 16).toString(16)).join('');
+  return `${hex(8)}-${hex(4)}-${hex(4)}-${hex(4)}-${hex(12)}`;
 }
 
 /**

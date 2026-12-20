@@ -17,9 +17,12 @@ export class ChatApiError extends Error {
   }
 }
 
-/** Joins `https://host/app` (with or without a trailing slash) and `/token`. */
+/**
+ * Joins `https://host/app` (with or without a trailing slash) and `/token`.
+ * 0.2.0 talks to API v2; 0.1.x apps keep working against v1, which stays up.
+ */
 export function chatUrl(baseUrl: string, path: string): string {
-  return `${baseUrl.replace(/\/+$/, '')}/api/v1/chat${path}`;
+  return `${baseUrl.replace(/\/+$/, '')}/api/v2/chat${path}`;
 }
 
 export function resolveFetch(custom?: FetchLike): FetchLike {

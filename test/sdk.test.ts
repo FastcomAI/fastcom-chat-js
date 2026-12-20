@@ -2,7 +2,7 @@ import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { ChatApiError, ChatClient, ChatServer, type ChatStream, type StreamEvent, type StreamTransport } from '../src/index.js';
+import { ChatApiError, ChatClient, ChatServer, pickText, type ChatStream, type StreamEvent, type StreamTransport } from '../src/index.js';
 import { SseParser } from '../src/sse.js';
 import { TokenCache } from '../src/token.js';
 
@@ -67,9 +67,13 @@ describe('ChatClient', () => {
         expect(JSON.parse(init.body as string)).toEqual({ endUserId: 'u1', endUserName: 'Jane' });
         return json({ token: 'session', expiresIn: 1800, tokenType: 'Bearer' });
       }
-      expect(url).toBe(`${BASE}/api/v1/chat/message`);
+      expect(url).toBe(`${BASE}/api/v2/chat/message`);
       expect((init.headers as Record<string, string>).Authorization).toBe('Bearer session');
-      expect(JSON.parse(init.body as string)).toEqual({ content: 'hi', messageType: 'TEXT' });
+      expect(JSON.parse(init.body as string)).toEqual({
+        content: 'hi',
+        messageType: 'TEXT',
+        clientMessageId: expect.stringMatching(/^[A-Za-z0-9-]{8,64}$/),
+      });
       return json({ messageId: 'm1', conversationWithId: 'c1' }, 201);
     });
     const client = new ChatClient({
@@ -120,7 +124,11 @@ describe('ChatClient', () => {
         expect(file.name).toBe('photo.png');
         return json({ url: 'https://storage/x.png', messageType: 'IMAGE' }, 201);
       }
-      expect(JSON.parse(init.body as string)).toEqual({ content: 'https://storage/x.png', messageType: 'IMAGE' });
+      expect(JSON.parse(init.body as string)).toEqual({
+        content: 'https://storage/x.png',
+        messageType: 'IMAGE',
+        clientMessageId: expect.any(String),
+      });
       return json({ messageId: 'm', conversationWithId: 'c' }, 201);
     });
     const client = new ChatClient({ baseUrl: BASE, tokenProvider: async () => 't', fetch: fetchMock as unknown as typeof fetch });
@@ -159,6 +167,8 @@ describe('ChatStream', () => {
       }
       if (opened === 2) return { status: 401, body: 'Invalid or expired session token' };
       onText('data: {"type":"rating","messageId":"m1","answer":{"score":5,"comment":null,"at":"t"}}\n\n');
+      onText('data: {"type":"read","at":"2026-12-14T10:06:00.000Z"}\n\n');
+      onText('data: {"type":"typing","on":true,"ttl":8000}\n\n');
       await new Promise((_, reject) => req.signal.addEventListener('abort', () => reject(new Error('aborted'))));
       return { status: 200 };
     };
@@ -167,13 +177,23 @@ describe('ChatStream', () => {
     const events: StreamEvent[] = [];
     const messages: string[] = [];
     const states: string[] = [];
+    const reads: string[] = [];
+    const typing: boolean[] = [];
     const stream = client.connect(
-      { onEvent: (e) => events.push(e), onMessage: (m) => messages.push(m.content), onStateChange: (s) => states.push(s) },
+      {
+        onEvent: (e) => events.push(e),
+        onMessage: (m) => messages.push(m.content),
+        onRead: (r) => reads.push(r.at),
+        onTyping: (t) => typing.push(t.on),
+        onStateChange: (s) => states.push(s),
+      },
       { maxBackoffMs: 20 },
     );
-    await waitFor(() => events.some((e) => e.type === 'rating'));
+    await waitFor(() => events.some((e) => e.type === 'typing'));
     stream.close();
     expect(messages).toEqual(['hello']);
+    expect(reads).toEqual(['2026-12-14T10:06:00.000Z']);
+    expect(typing).toEqual([true]);
     expect(tokens).toEqual(['Bearer t1', 'Bearer t1', 'Bearer t2']);
     expect(states[0]).toBe('connecting');
     expect(states).toContain('open');
@@ -214,7 +234,7 @@ describe('fetch stream transport against a real HTTP server', () => {
 
   it('reads SSE over a live socket', async () => {
     server = createServer((req, res) => {
-      expect(req.url).toBe('/app/api/v1/chat/stream');
+      expect(req.url).toBe('/app/api/v2/chat/stream');
       expect(req.headers.authorization).toBe('Bearer live');
       res.writeHead(200, { 'Content-Type': 'text/event-stream' });
       res.write('data: {"type":"connected","appId":"a","endUserId":"u"}\n\n');
@@ -399,5 +419,148 @@ describe('review fixes', () => {
     stream.close();
     expect(at[1]! - at[0]!).toBeGreaterThanOrEqual(290);
     expect(errors[0]).toMatchObject({ status: 429, retryAfter: 0.3 });
+  });
+});
+
+describe('API v2 (0.2.0)', () => {
+  type Seen = { url: string; method: string; body: unknown };
+  function recorder(answer: (url: string) => Response) {
+    const seen: Seen[] = [];
+    const fetchMock = vi.fn(async (url: string, init: RequestInit) => {
+      seen.push({
+        url: url.split('/api')[1]!,
+        method: init.method ?? 'GET',
+        body: typeof init.body === 'string' ? JSON.parse(init.body) : undefined,
+      });
+      return answer(url);
+    });
+    const client = new ChatClient({ baseUrl: BASE, tokenProvider: async () => 't', fetch: fetchMock as unknown as typeof fetch });
+    return { client, seen };
+  }
+
+  it('reuses the clientMessageId when the token refresh retries a send', async () => {
+    let n = 0;
+    const bodies: { clientMessageId?: string }[] = [];
+    const client = new ChatClient({
+      baseUrl: BASE,
+      tokenProvider: async () => `t${++n}`,
+      fetch: (async (_url: string, init: RequestInit) => {
+        bodies.push(JSON.parse(init.body as string));
+        return bodies.length === 1 ? json({ error: 'expired' }, 401) : json({ messageId: 'm', conversationWithId: 'c' }, 201);
+      }) as unknown as typeof fetch,
+    });
+    await client.sendMessage('hi');
+    expect(bodies).toHaveLength(2);
+    expect(bodies[0]!.clientMessageId).toBe(bodies[1]!.clientMessageId);
+  });
+
+  it('sends your own clientMessageId and reads a duplicate answer', async () => {
+    const { client, seen } = recorder(() => json({ messageId: 'old', conversationWithId: 'c', duplicate: true }));
+    const res = await client.sendMessage('hi', 'TEXT', { clientMessageId: 'retry-0001' });
+    expect(seen[0]!.body).toEqual({ content: 'hi', messageType: 'TEXT', clientMessageId: 'retry-0001' });
+    expect(res.duplicate).toBe(true);
+  });
+
+  it('taps a button by message, index and card', async () => {
+    const { client, seen } = recorder(() => json({ messageId: 'm', conversationWithId: 'c' }, 201));
+    await client.tapButton({ messageId: 'm9', index: 1, card: 2 });
+    expect(seen[0]).toMatchObject({
+      url: '/v2/chat/message',
+      method: 'POST',
+      body: { buttonTap: { messageId: 'm9', index: 1, card: 2 }, clientMessageId: expect.any(String) },
+    });
+  });
+
+  it('reads a history page with its cursor', async () => {
+    const page = {
+      messages: [
+        {
+          messageId: 'm1',
+          content: 'Book?',
+          messageType: 'TEXT',
+          isFromPage: true,
+          platformMessageId: 'p1',
+          timestamp: 'now',
+          status: 'SENT',
+          interaction: { type: 'buttons', buttons: [{ type: 'postback', title: 'Yes', payload: 'Y' }] },
+        },
+      ],
+      hasMoreBefore: false,
+      unreadCount: 1,
+      businessReadAt: null,
+    };
+    const { client, seen } = recorder(() => json(page));
+    expect(await client.getMessages({ before: 'm5', limit: 20 })).toEqual(page);
+    expect(seen[0]!.url).toBe('/v2/chat/messages?before=m5&limit=20');
+    await client.getMessages();
+    expect(seen[1]!.url).toBe('/v2/chat/messages');
+    await expect(client.getMessages({ before: 'a', after: 'b' })).rejects.toThrow('not both');
+  });
+
+  it('sends a receipt and expects no body', async () => {
+    const { client, seen } = recorder(() => new Response(null, { status: 204 }));
+    await client.sendReceipt('read', 'm1');
+    expect(seen[0]).toEqual({ url: '/v2/chat/receipt', method: 'POST', body: { type: 'read', upTo: 'm1' } });
+  });
+
+  it('sends rich replies from the Agent API', async () => {
+    const seen: unknown[] = [];
+    const server = new ChatServer({
+      baseUrl: BASE,
+      secretKey: 'sk_live_x',
+      fetch: (async (url: string, init: RequestInit) => {
+        seen.push({ url: url.split('/api')[1], body: JSON.parse(init.body as string) });
+        return json({ messageId: 'm1', conversationWithId: 'c', messageIds: ['m1', 'm2'] }, 201);
+      }) as unknown as typeof fetch,
+    });
+    const res = await server.reply({ endUserId: 'u1', content: 'Options', cards: [{ title: 'Room', buttons: [] }] });
+    expect(seen[0]).toEqual({
+      url: '/v2/chat/agent/reply',
+      body: { endUserId: 'u1', content: 'Options', cards: [{ title: 'Room', buttons: [] }] },
+    });
+    expect(res.messageIds).toEqual(['m1', 'm2']);
+  });
+
+  it('reads the chat screen look and home screen from the config', async () => {
+    const config = {
+      appId: 'a1',
+      name: 'App',
+      botConnected: true,
+      botActive: true,
+      ui: { primaryColor: '#2563eb', theme: 'dark', welcomeMessage: '', updatedAt: null },
+      homeScreen: { enabled: true, openOn: 'home', cards: [{ id: 'card_chat', action: { type: 'chat' } }] },
+    };
+    const { client, seen } = recorder(() => json(config));
+    const res = await client.getConfig();
+    expect(seen[0]!.url).toBe('/v2/chat/config');
+    expect(res.ui?.primaryColor).toBe('#2563eb');
+    expect(res.homeScreen?.cards[0]!.action).toEqual({ type: 'chat' });
+  });
+
+  it('reads the FAQ and info pages', async () => {
+    const help = { categories: [{ id: 'c1', title: { en: 'Flights' } }], articles: [], pages: [] };
+    const { client, seen } = recorder(() => json(help));
+    expect(await client.getHelp()).toEqual(help);
+    expect(seen[0]).toMatchObject({ url: '/v2/chat/help', method: 'GET' });
+  });
+
+  it('counts a card tap and expects no body', async () => {
+    const { client, seen } = recorder(() => new Response(null, { status: 204 }));
+    await client.trackCardClick('card_chat');
+    expect(seen[0]).toEqual({ url: '/v2/chat/event', method: 'POST', body: { type: 'card_click', cardId: 'card_chat' } });
+  });
+
+  it('sends the FAQ article the user came from, only when there is one', async () => {
+    const { client, seen } = recorder(() => json({ messageId: 'm', conversationWithId: 'c' }, 201));
+    await client.sendMessage('Still need help', 'TEXT', { helpArticleId: 'art1' });
+    expect(seen[0]!.body).toMatchObject({ content: 'Still need help', helpArticle: { id: 'art1' } });
+    await client.sendMessage('hi');
+    expect(seen[1]!.body).not.toHaveProperty('helpArticle');
+  });
+
+  it('picks Bangla text when there is some, else English', () => {
+    expect(pickText({ en: 'Hello', bn: 'হ্যালো' }, 'bn')).toBe('হ্যালো');
+    expect(pickText({ en: 'Hello' }, 'bn')).toBe('Hello');
+    expect(pickText(null, 'en')).toBe('');
   });
 });

@@ -2,11 +2,28 @@ import { chatUrl, parseJson, resolveFetch, type FetchLike } from './http.js';
 import { isReactNative } from './transport.js';
 import type {
   BotState,
+  ChatButton,
+  ChatCard,
   SendableMessageType,
   SendMessageResult,
   SessionToken,
   ThreadPage,
 } from './types.js';
+
+/** `ChatServer.reply` input. */
+export interface AgentReplyInput {
+  endUserId: string;
+  content: string;
+  messageType?: SendableMessageType;
+  /** 1-10 buttons under a TEXT `content` (at most 640 characters with buttons). */
+  buttons?: ChatButton[];
+  /** Chips under a TEXT `content`; not with `buttons`. */
+  quickReplies?: { title: string; payload: string }[];
+  /** A carousel sent after `content`, as its own message. */
+  cards?: ChatCard[];
+  /** Text under media. */
+  caption?: string;
+}
 
 export interface ChatServerOptions {
   /** Your deployment's base URL, e.g. `https://your-domain.com/app`. */
@@ -76,8 +93,14 @@ export class ChatServer {
     return this.#post<SessionToken>('/token', input);
   }
 
-  /** Replies to an end user as the business. They must have written first (404 otherwise). */
-  reply(input: { endUserId: string; content: string; messageType?: SendableMessageType }): Promise<SendMessageResult> {
+  /**
+   * Replies to an end user as the business. They must have written first (404 otherwise).
+   *
+   * Optionally offer `buttons` or `quickReplies` under a TEXT `content`, send
+   * `cards` after it as their own message (`messageIds` then lists both), or put
+   * a `caption` under media. Apps on SDK 0.1.x show only the text.
+   */
+  reply(input: AgentReplyInput): Promise<SendMessageResult> {
     return this.#post<SendMessageResult>('/agent/reply', input);
   }
 
