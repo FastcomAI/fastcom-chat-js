@@ -97,6 +97,8 @@ export interface ChatAppearance {
     inputPlaceholder: string | null;
     botBubbleColor: HexColor | null;
     userBubbleColor: HexColor | null;
+    /** The chat's background in the dark theme. null = the standard dark green. */
+    darkBackgroundColor: HexColor | null;
   };
   footer: { showPoweredBy: boolean };
 }

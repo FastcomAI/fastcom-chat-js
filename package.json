@@ -1,6 +1,6 @@
 {
   "name": "@fastcom/chat",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "JavaScript/TypeScript SDK for the Fastcom Mobile Chat API",
   "license": "MIT",
   "author": "FastcomAI",
